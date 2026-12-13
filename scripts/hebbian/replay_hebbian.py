@@ -38,11 +38,19 @@ Output: <results_dir>/replay_<which>_<timestamp>/
   weights_ep<k>.npz                with --record_weights: weights + activations of one swarm
                                    over time, and the weight change rate of all swarms
 Analysis scripts (project folder): diagnose_replay.py (errors table), plot_replay.py, plot_weights.py.
+
+MAPPO with Jack's network (Dec 7): give --results_dir a train_mappo_full.py run folder
+(logs/skrl/mappo_full/<run>, the one with run_args.json and checkpoints/). The skrl policy then flies instead
+of the Hebbian network (mean action, no sampling), with the same flights, recordings and outputs:
+  replay_hebbian.py --headless --results_dir logs/skrl/mappo_full/<run> --num_envs 32 --n_episodes 2
+  (--ckpt <path> for another checkpoint than the last agent_<steps>.pt)
 """
 
 import argparse
+import glob
 import json
 import os
+import re
 import time
 
 from isaaclab.app import AppLauncher
@@ -59,6 +67,12 @@ parser.add_argument("--best_gen", type=int, default=-1,
 parser.add_argument("--gen", type=int, default=-1,
                     help="with --which theta: replay results/<run>/theta_hist/theta_gen<gen>.npy (the search centre "
                          "at that generation); with --which best: same as --best_gen")
+parser.add_argument("--mass_change_at", type=float, default=-1.0,
+                    help="mid-flight change: at this time [s] the payload mass becomes --mass_after (all swarms)")
+parser.add_argument("--mass_after", type=float, default=None, help="payload mass [kg] after --mass_change_at")
+parser.add_argument("--attach_slide", type=float, default=None,
+                    help="random cable attachment points (max offset, m); default: as in training (train_args.json)")
+parser.add_argument("--com_margin", type=float, default=None, help="CoM margin for --attach_slide (default: as trained)")
 parser.add_argument("--goal_at_start", action="store_true",
                     help="hold test: after the reset the goal is set to the payload's start pose (zero error)")
 parser.add_argument("--test_signal", choices=["none", "step_z", "sine_x", "rate_p", "pd"], default="none",
@@ -92,6 +106,8 @@ parser.add_argument("--zero_action", action="store_true",
                          "is not used. Shows where the payload settles on its own (prints its tilt over time)")
 parser.add_argument("--freeze_after", type=float, default=-1,
                     help="switch plasticity off after this many seconds of each flight (default: never)")
+parser.add_argument("--ckpt", type=str, default=None,
+                    help="MAPPO run only: checkpoint to fly (default: the highest agent_<steps>.pt of the run)")
 parser.add_argument("--zero_id", action="store_true", help="set the one-hot drone ID inputs (12:15) to 0")
 parser.add_argument("--record_weights", action="store_true",
                     help="save the 3 networks of one swarm during each episode (weights_ep<k>.npz, for plot_network.py)")
@@ -103,6 +119,8 @@ parser.add_argument("--cam_eye", type=float, nargs=3, default=[9.0, -9.0, 7.0])
 parser.add_argument("--cam_lookat", type=float, nargs=3, default=[0.0, 0.0, 1.5])
 AppLauncher.add_app_launcher_args(parser)
 args_cli, _ = parser.parse_known_args()
+if args_cli.mass_change_at >= 0 and args_cli.mass_after is None:
+    parser.error("--mass_change_at needs --mass_after")
 if args_cli.video:
     args_cli.enable_cameras = True  # needed for render_mode="rgb_array", before AppLauncher
 
@@ -200,6 +218,11 @@ class WeightRecorder:
                             w0_abs=self.W0.abs().mean(1)[: self.b.n_envs].cpu().numpy())
 
 
+def _o(obs):
+    """Column shift of the inputs after the drone ID: 0 with the ID (45 inputs), -3 without it (42, --remove_id)."""
+    return -3 if obs.shape[-1] == 42 else 0
+
+
 def plasticity_gate(obs_all, gate_pos, gate_att, mode="max"):
     """Neuromodulation of the Hebbian update, per drone (None = no gate).
 
@@ -211,9 +234,9 @@ def plasticity_gate(obs_all, gate_pos, gate_att, mode="max"):
     """
     terms = []
     if gate_pos > 0:
-        terms.append(obs_all[:, 33:36].norm(dim=1) / gate_pos)
+        terms.append(obs_all[:, 33 + _o(obs_all):36 + _o(obs_all)].norm(dim=1) / gate_pos)
     if gate_att > 0:
-        R = obs_all[:, 36:45].reshape(-1, 3, 3)
+        R = obs_all[:, 36 + _o(obs_all):45 + _o(obs_all)].reshape(-1, 3, 3)
         cos = ((R.diagonal(dim1=1, dim2=2).sum(1) - 1) / 2).clamp(-1, 1)
         terms.append(torch.rad2deg(torch.arccos(cos)) / gate_att)
     if not terms:
@@ -252,8 +275,16 @@ def test_signal_actions(kind, t, obs):
         a[:, 3] = 0.5 if 1.0 <= t < 1.5 else (-0.5 if 1.5 <= t < 2.0 else 0.0)
     elif kind == "pd":
         # inputs 33:36 = payload goal position error (goal - payload), 27:30 = drone linear velocity
-        a[:, :3] = (2.0 * obs[:, 33:36] - 2.0 * obs[:, 27:30]).clamp(-5.0, 5.0)
+        a[:, :3] = (2.0 * obs[:, 33 + _o(obs):36 + _o(obs)] - 2.0 * obs[:, 27 + _o(obs):30 + _o(obs)]).clamp(-5.0, 5.0)
     return a
+
+
+def set_payload_mass(u, mass):
+    """Set the payload mass of every env now, with the env's own mass event (same body, absolute value)."""
+    term = u.event_manager.get_term_cfg("randomize_mass")
+    params = dict(term.params)
+    params["mass_distribution_params"] = (float(mass), float(mass))
+    term.func(u, None, **params)
 
 
 def load_genome(results_dir, which, best_gen=-1, gen=-1):
@@ -298,22 +329,95 @@ def open_writer(path, fps):
         return None
 
 
+def is_mappo_run(folder):
+    """A train_mappo_full.py run folder (run_args.json + checkpoints/) rather than a Hebbian results folder."""
+    return (os.path.isfile(os.path.join(folder, "run_args.json"))
+            and not os.path.isfile(os.path.join(folder, "train_args.json")))
+
+
+def last_checkpoint(run_dir):
+    cks = glob.glob(os.path.join(run_dir, "checkpoints", "agent_*.pt"))
+    cks = [(int(re.search(r"agent_(\d+)\.pt$", c).group(1)), c) for c in cks if re.search(r"agent_(\d+)\.pt$", c)]
+    if not cks:
+        raise SystemExit(f"no checkpoints/agent_<steps>.pt in {run_dir}")
+    return max(cks)[1]
+
+
+def build_mappo_policy(env, run_dir, ta, ckpt, agents):
+    """Jack's skrl MAPPO policy, rebuilt exactly as in training (same agent cfg, same spaces), weights and input
+    statistics loaded from the checkpoint. Returns act(obs_dict) -> (n_agents * n_envs, 5) mean actions, in the
+    same layout as the Hebbian brains (agent-major)."""
+    import tempfile
+
+    import yaml
+    from isaaclab_rl.skrl import SkrlVecEnvWrapper
+    from skrl.utils.runner.torch import Runner
+
+    cfg = None
+    for cfg_file in (os.path.join(run_dir, "params", "agent.yaml"), ta.get("cfg_path")):   # as trained, else Jack's cfg
+        try:
+            with open(cfg_file) as f:
+                cfg = yaml.safe_load(f)
+            break
+        except Exception as e:
+            print(f"[mappo] could not read {cfg_file} ({type(e).__name__}), trying the next config", flush=True)
+    if cfg is None:
+        raise SystemExit("no readable agent config for this MAPPO run")
+    cfg["trainer"]["close_environment_at_exit"] = False
+    cfg["agent"]["experiment"]["directory"] = tempfile.mkdtemp(prefix="mappo_replay_")
+    cfg["agent"]["experiment"]["write_interval"] = 0
+    cfg["agent"]["experiment"]["checkpoint_interval"] = 0
+    runner = Runner(SkrlVecEnvWrapper(env, ml_framework="torch"), cfg)
+    agent = runner.agent
+    agent.load(os.path.abspath(ckpt))
+    agent.enable_training_mode(False, apply_to_models=True)
+    print(f"[mappo] policy from {ckpt}", flush=True)
+
+    @torch.no_grad()
+    def act(obs):
+        out = []
+        for a in agents:
+            x = agent._observation_preprocessor[a](obs[a])
+            _, o = agent.policies[a].act({"observations": x, "states": None}, role="policy")
+            out.append(o["mean_actions"].float())
+        return torch.cat(out, 0)
+
+    return act
+
+
 def main():
+    mappo = is_mappo_run(args_cli.results_dir)
     if args_cli.which == "best" and args_cli.gen >= 0:
         args_cli.best_gen = args_cli.gen
-    genome = load_genome(args_cli.results_dir, args_cli.which, args_cli.best_gen, args_cli.gen)
+    genome = None if mappo else load_genome(args_cli.results_dir, args_cli.which, args_cli.best_gen, args_cli.gen)
+    if mappo and (args_cli.zero_id or args_cli.record_weights or args_cli.freeze_after >= 0 or args_cli.lr != 0.001):
+        raise SystemExit("--zero_id / --record_weights / --freeze_after / --lr are for Hebbian runs only")
     n_envs, T = args_cli.num_envs, args_cli.episode_steps
 
     env_cfg = MARLHoverEnvCfg()
     drone = args_cli.drone                                  # default: the drone the run was trained with
-    _tp = os.path.join(args_cli.results_dir, "train_args.json")
-    if drone is None and os.path.isfile(_tp):
+    _tp = os.path.join(args_cli.results_dir, "run_args.json" if mappo else "train_args.json")
+    _ta = {}
+    if os.path.isfile(_tp):
         with open(_tp) as f:
-            drone = json.load(f).get("drone")
+            _ta = json.load(f)
+    if drone is None:
+        drone = _ta.get("drone")
     env_cfg.use_drone(drone or "falcon", args_cli.robot_usd)
+    remove_id = bool(_ta.get("remove_id", False))           # trained without the ID inputs: 42 inputs
+    env_cfg.include_drone_id = not remove_id
+    # random attachment points: as in training unless given (--attach_slide 0 = the nominal attachments)
+    slide = args_cli.attach_slide if args_cli.attach_slide is not None else float(_ta.get("attach_slide", 0.0) or 0.0)
+    if slide > 0:
+        env_cfg.use_attachment_slide(slide, args_cli.com_margin if args_cli.com_margin is not None
+                                     else float(_ta.get("com_margin", 0.03)))
     print(f"drone model: {env_cfg.drone} | USD {env_cfg.robot_cfg.spawn.usd_path}", flush=True)
     env_cfg.scene.num_envs = n_envs
     env_cfg.history_len = 1
+    if mappo:                        # the policy reads a stack of observations, as in training
+        hist = int(_ta.get("history_len", 3))
+        env_cfg.history_len = hist
+        env_cfg.observation_spaces = {a: (42 if remove_id else 45) * hist for a in env_cfg.possible_agents}
     if args_cli.seed >= 0:
         env_cfg.seed = args_cli.seed
     if args_cli.payload_mass is not None:
@@ -375,26 +479,45 @@ def main():
     # network shape and input scaling as in training (older runs: 17-17, fixed bounds)
     hidden = tuple(targs.get("hidden", [17, 17]))
     obs_mean = obs_std = None
-    if targs.get("obs_norm", "fixed") == "z":
+    if not mappo and targs.get("obs_norm", "fixed") == "z":
         with open(os.path.join(args_cli.results_dir, "zstats.json")) as f:
             zs = json.load(f)
         obs_mean, obs_std = zs["mean"], zs["std"]
-    brains = BatchedHebbian(lr=args_cli.lr, device=device, decay=hebb_decay * u.step_dt,
+    if remove_id and args_cli.zero_id:
+        raise ValueError("this run has no ID inputs (--remove_id); --zero_id does not apply")
+    brains = None if mappo else BatchedHebbian(n_states=42 if remove_id else 45, lr=args_cli.lr, device=device, decay=hebb_decay * u.step_dt,
                             hidden=hidden, obs_mean=obs_mean, obs_std=obs_std)
     print(f"network hidden layers {hidden}, inputs {'z-normalised' if obs_mean is not None else 'fixed bounds'}",
           flush=True)
+    # ID inputs at the value that is 0 after scaling (as train_hebbian.py --no_id); runs trained without the ID
+    # are always replayed without it
+    id_fill = torch.tensor(obs_mean[12:15] if obs_mean is not None else [0.0, 0.0, 0.0], device=device)
+    if targs.get("no_id"):
+        args_cli.zero_id = True
+        print("run trained without the drone ID: ID inputs hidden", flush=True)
     fw = os.path.join(args_cli.results_dir, "fixed_weights.npy")
-    if genome.size == 4 * brains.n_syn and os.path.isfile(fw):       # --from_mappo run: only A, B, C, D evolved
+    if not mappo and genome.size == 4 * brains.n_syn and os.path.isfile(fw):       # --from_mappo run: only A, B, C, D evolved
         genome = np.concatenate([np.load(fw).astype(np.float64).reshape(-1), genome])
         print(f"start weights from {fw} (fixed during training)", flush=True)
-    if args_cli.record_weights and brains.W2 is None:
+    if args_cli.record_weights and (mappo or brains.W2 is None):
         raise SystemExit("--record_weights only supports the network with 2 hidden layers")
     stamp = time.strftime("%Y%m%d_%H%M%S")
+    policy = None
+    if mappo:
+        ckpt = args_cli.ckpt or last_checkpoint(args_cli.results_dir)
+        policy = build_mappo_policy(env, args_cli.results_dir, _ta, ckpt, agents)
     label = args_cli.which if args_cli.which == "theta" or args_cli.best_gen == -1 else f"best_gen{args_cli.best_gen}"
     if args_cli.which == "theta" and args_cli.gen >= 0:
         label = f"theta_gen{args_cli.gen:04d}"
+    if mappo:
+        m_ = re.search(r"agent_(\d+)\.pt$", ckpt)
+        label = f"mappo_{m_.group(1)}" if m_ else "mappo_" + os.path.splitext(os.path.basename(ckpt))[0]
     if args_cli.goal_at_start:
         label += "_goalatstart"
+    if slide > 0:
+        label += f"_slide{slide:g}"
+    if args_cli.mass_change_at >= 0:
+        label += f"_mjump{args_cli.mass_after:g}at{args_cli.mass_change_at:g}s"
     if args_cli.test_signal != "none":
         label = f"signal_{args_cli.test_signal}"        # the genome is not used
     if args_cli.payload_mass is not None:
@@ -411,18 +534,21 @@ def main():
         label += f"_{env_cfg.drone}" + ("_usd" if args_cli.robot_usd else "")
     out_dir = os.path.join(args_cli.results_dir, f"replay_{label}_{stamp}")
     os.makedirs(out_dir, exist_ok=True)
-    summary = [f"genome: {args_cli.which} from {args_cli.results_dir}, Hebbian lr {args_cli.lr}, payload {mass:.3f} kg, "
+    summary = [(f"MAPPO policy {ckpt}" if mappo else f"genome: {args_cli.which} from {args_cli.results_dir}, Hebbian lr {args_cli.lr}") + f", payload {mass:.3f} kg, "
                f"seed {args_cli.seed}",
                f"bounding box: ±{getattr(u.cfg, 'bounding_box_threshold', '?')} m (drone positions, any axis)", ""]
     all_survived = []
 
     for ep in range(args_cli.n_episodes):
-        brains.load(genome[None, :], n_envs, n_agents)
-        brains.lr = args_cli.lr
+        if not mappo:
+            brains.load(genome[None, :], n_envs, n_agents)
+            brains.lr = args_cli.lr
         if args_cli.seed >= 0:                       # same start/goal pairs for every controller
             torch.manual_seed(args_cli.seed + ep)
             np.random.seed(args_cli.seed + ep)
         obs, _ = env.reset()
+        if args_cli.mass_change_at >= 0 and ep > 0:          # back to the starting mass for the next episode
+            set_payload_mass(u, mass)
         if args_cli.goal_at_start:              # goal = the payload's start pose, then fresh observations
             st = u.robot.data.body_com_state_w
             st = getattr(st, "torch", st)[:, u._payload_idx].reshape(u.num_envs, -1)
@@ -437,6 +563,7 @@ def main():
         rotor_sums, alive_steps = torch.zeros(3, device=device), torch.zeros((), device=device)
         first_crash = np.full(n_envs, T)
         reasons = np.zeros((n_envs, len(CRASH_REASONS)), dtype=bool)
+        attach0 = u.attach_offsets.cpu().numpy().copy() if hasattr(u, "attach_offsets") else np.zeros((n_envs, 3, 2))
         rec = {k: [] for k in ["drones", "load", "goal", "actions", "alive",
                                "att_err", "load_R", "goal_R", "load_linvel", "load_angvel",
                                "acc_meas", "rate_meas", "drone_quat"]}
@@ -447,16 +574,25 @@ def main():
             writer = open_writer(clip_tmp, fps)
 
         for t in range(T):
+            if args_cli.mass_change_at >= 0 and t == int(round(args_cli.mass_change_at / u.step_dt)):
+                set_payload_mass(u, args_cli.mass_after)
+                pm_now = payload_masses(u)
+                print(f"t = {t * u.step_dt:.2f} s: payload mass {mass:.2f} -> "
+                      f"{float(pm_now.mean()) if pm_now is not None else float('nan'):.2f} kg (asked {args_cli.mass_after})",
+                      flush=True)
             obs_all = torch.cat([obs[a] for a in agents], dim=0)
             if args_cli.zero_id:
-                obs_all[:, 12:15] = 0.0
-            if args_cli.freeze_after >= 0 and t * u.step_dt >= args_cli.freeze_after:
+                obs_all[:, 12:15] = id_fill.to(obs_all.dtype)
+            if not mappo and args_cli.freeze_after >= 0 and t * u.step_dt >= args_cli.freeze_after:
                 brains.lr = 0.0
             mask = alive.repeat(n_agents)
             if wrec:
                 wrec.before(t, obs_all, bool(alive[args_cli.record_env]))
-            gate = plasticity_gate(obs_all, hebb_gate, hebb_gate_att, hebb_gate_mode)
-            acts = brains.act(obs_all, update_mask=mask, gate=gate) * mask.unsqueeze(1)
+            if mappo:
+                acts = policy(obs) * mask.unsqueeze(1)
+            else:
+                gate = plasticity_gate(obs_all, hebb_gate, hebb_gate_att, hebb_gate_mode)
+                acts = brains.act(obs_all, update_mask=mask, gate=gate) * mask.unsqueeze(1)
             if args_cli.zero_action:
                 acts = torch.zeros_like(acts)
             if args_cli.test_signal != "none":
@@ -524,6 +660,8 @@ def main():
                             acc_meas=np.stack(rec["acc_meas"]), rate_meas=np.stack(rec["rate_meas"]),
                             drone_quat=np.stack(rec["drone_quat"]),          # (T, n_envs, 3 drones, 3 or 4)
                             goal_at_start=args_cli.goal_at_start, test_signal=args_cli.test_signal,
+                            attach_offsets=attach0,   # (envs, 3 attachments, x/y) offsets from nominal [m]
+                            mass_change_at=args_cli.mass_change_at, mass_after=args_cli.mass_after or np.nan,
                             reason_names=np.array(CRASH_REASONS), step_dt=u.step_dt, payload_mass=mass,
                             hebbian_lr=args_cli.lr, hebb_decay=hebb_decay, hebb_gate=hebb_gate,
                             hebb_gate_att=hebb_gate_att, seed=args_cli.seed, hebb_gate_mode=hebb_gate_mode, zero_action=args_cli.zero_action,

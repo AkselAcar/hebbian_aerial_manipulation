@@ -6,24 +6,25 @@
 #SBATCH -c 8
 #SBATCH --mem=32G
 #SBATCH --time=01:00:00
-#SBATCH --array=0-14
 #SBATCH -J mass_replays
 #SBATCH -o logs/%x_%A_%a.out
 
-# Out-of-distribution test 1 (Fuda, Nov 23): payload mass. Every controller was trained with 1.4 kg only.
-# Each controller flies the exam flights (same seed, 64 flights) with the payload at 0.7 ... 2.2 kg.
-#   CTRL 0  E1 Hebbian (best, OmniNxt)        plasticity on, as trained
-#   CTRL 1  E1 Hebbian, plasticity OFF         same weights, Hebbian lr 0 -> what does plasticity add?
-#   CTRL 2  MAPPO (OmniNxt, lr 5e-5)          static network
-# Task i -> controller i / 5, mass i % 5.  Then: python3 plot_mass_sweep.py --replays results/*/replay_*_m* --out mass_sweep
+# Out-of-distribution test: payload mass. Every controller was trained with 1.4 kg only.
+# Each controller flies the exam flights (seed 0, 64 flights) at 0.7 / 1.0 / 1.4 / 1.8 / 2.2 kg.
+#   sbatch --array=0-<5*N-1> jobs/mass_replays.sh mass_runs.txt
+# mass_runs.txt: one controller per line: "<results folder> <Hebbian lr>"
+#   lr 0.001 = as trained; lr 0 = plasticity switched off (an ablation, not a fair baseline).
+# Task i -> line i / 5, mass i % 5.  Then: python3 plot_mass_sweep.py --replays results/*/replay_*_m* --out mass_sweep
 
-RUNS=(results/3262390_E1_fuda_omninxt results/3262390_E1_fuda_omninxt results/mappo_omninxt_lr5e-5)
-HLR=(0.001 0 0.001)
+LIST=$1
+mapfile -t LINES < <(grep -v '^\s*#' "$LIST" | grep -v '^\s*$')
 MASSES=(0.7 1.0 1.4 1.8 2.2)
 i=$SLURM_ARRAY_TASK_ID
-C=$((i / 5)); M=${MASSES[$((i % 5))]}
-RUN=${RUNS[$C]}
-echo "task $i: $RUN, Hebbian lr ${HLR[$C]}, payload $M kg"
+read -r RUN HLR <<< "${LINES[$((i / 5))]}"
+HLR=${HLR:-0.001}
+M=${MASSES[$((i % 5))]}
+[ -f "$RUN/theta.npy" ] || { echo "task $i: no theta.npy in '$RUN'"; exit 1; }
+echo "task $i: $RUN, Hebbian lr $HLR, payload $M kg"
 
 REPO=$HOME/lis_semester_project/MARL_cooperative_aerial_manipulation_ext
 SIF=$HOME/containers/isaaclab_3.0.0-beta2.sif
@@ -39,5 +40,5 @@ apptainer exec --nv \
     export PYTHONPATH=/workspace/project/exts/MARL_mav_carry_ext:\$PYTHONPATH
     cd /workspace/project
     /workspace/isaaclab/_isaac_sim/python.sh scripts/hebbian/replay_hebbian.py --headless \
-      --results_dir $RUN --which theta --num_envs 32 --n_episodes 2 --lr ${HLR[$C]} --payload_mass $M
+      --results_dir $RUN --which theta --num_envs 32 --n_episodes 2 --lr $HLR --payload_mass $M
   "

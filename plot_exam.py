@@ -32,7 +32,10 @@ FAMILY = {"new": plt.get_cmap("Blues"), "mappo": plt.get_cmap("Oranges"), "old":
 
 def label_of(folder):
     run = os.path.basename(os.path.dirname(os.path.normpath(folder)))
-    return re.sub(r"^\d+_", "", run)                      # drop the job id
+    name = re.sub(r"^\d+_", "", run)                     # drop the job id
+    if "heblr0" in os.path.basename(os.path.normpath(folder)):
+        name += " (plasticity off)"
+    return name
 
 
 def family_of(label):
@@ -58,6 +61,7 @@ def main():
     p.add_argument("--replays", nargs="+", required=True)
     p.add_argument("--labels", nargs="+", default=None)
     p.add_argument("--out", default="exam_plots")
+    p.add_argument("--event_at", type=float, default=None, help="draw a vertical line at this time [s] (e.g. a mass change)")
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
     labels = a.labels or [label_of(r) for r in a.replays]
@@ -100,6 +104,10 @@ def main():
                              "swarms still flying [%]"]):
         ax[k].set_xlabel("time [s]"); ax[k].set_ylabel(lab)
     ax[2].set_ylim(0, 102)
+    if a.event_at is not None:
+        for k in range(3):
+            ax[k].axvline(a.event_at, color="#8a8a86", lw=1, ls=":")
+        ax[2].text(a.event_at, 4, " change", color="#6b6b68", fontsize=10)
     ax[0].legend(fontsize=9, loc="upper right")
     fig.text(0.01, -0.03, "medians over the swarms still flying at that time; blue = Hebbian (Fuda's recipe), "
              "orange = MAPPO, grey = older Hebbian runs", fontsize=10, color="#6b6b68")

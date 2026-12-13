@@ -148,6 +148,38 @@ def apply_drone(root, d):
     return m_body
 
 
+SLIDE_MASS = 5e-3          # kg, the two small links of each sliding attachment
+SLIDE_INERTIA = 1e-7       # kg m^2
+SLIDE_LIMIT = 0.60         # m: lets an attachment reach any point of the rim (payload 0.55 x 0.45 m)
+
+
+def add_sliding_attachments(root):
+    """Make each cable's attachment point movable on the payload: load_link -> prismatic x -> prismatic y ->
+    (the cable's first ball joint, unchanged). The prismatic joints start at the original attachment point;
+    the env holds them with a stiff position drive at a random offset chosen at every reset."""
+    for i in range(1, N_DRONES + 1):
+        ball = find(root, "joint", f"rope_{i}_sphere_joint_0_joint_x")
+        if ball.find("parent").get("link") != "load_link":
+            raise SystemExit(f"rope_{i}: first ball joint is not attached to load_link")
+        o = ball.find("origin")
+        att, rpy = o.get("xyz"), o.get("rpy", "0 0 0")
+        prev = "load_link"
+        for axis, vec in (("x", "1 0 0"), ("y", "0 1 0")):
+            link = ET.SubElement(root, "link", name=f"rope_{i}_slide_{axis}_link")
+            set_inertial(link, SLIDE_MASS, (SLIDE_INERTIA,) * 3)
+            j = ET.SubElement(root, "joint", name=f"rope_{i}_slide_{axis}", type="prismatic")
+            ET.SubElement(j, "parent", link=prev)
+            ET.SubElement(j, "child", link=f"rope_{i}_slide_{axis}_link")
+            ET.SubElement(j, "origin", xyz=att if axis == "x" else "0 0 0", rpy="0 0 0")
+            ET.SubElement(j, "axis", xyz=vec)
+            ET.SubElement(j, "limit", lower=f"{-SLIDE_LIMIT}", upper=f"{SLIDE_LIMIT}", effort="1000", velocity="10")
+            prev = f"rope_{i}_slide_{axis}_link"
+        ball.find("parent").set("link", prev)
+        o.set("xyz", "0 0 0")
+        o.set("rpy", rpy)
+        print(f"[flycrane] rope_{i}: sliding attachment at {att} (prismatic x, y, +-{SLIDE_LIMIT} m)")
+
+
 def strip_meshes(root):
     """Replace every mesh by a primitive (fallback if the converter cannot read the .dae files)."""
     for link in root.findall("link"):
@@ -195,6 +227,8 @@ def main():
     ap.add_argument("--drone", default="omninxt", help="falcon (names only, for validation) or omninxt")
     ap.add_argument("--no_meshes", action="store_true",
                     help="replace the remaining .dae meshes (payload, and the Falcon in falcon mode) by boxes")
+    ap.add_argument("--slide", action="store_true",
+                    help="movable cable attachment points (2 prismatic joints each); output name flycrane_<drone>_slide")
     ap.add_argument("--convert", action="store_true", help="also convert to USD (needs Isaac Sim)")
     ap.add_argument("--convert_tool", type=Path, default=Path("/workspace/isaaclab/scripts/tools/convert_urdf.py"))
     a = ap.parse_args()
@@ -213,22 +247,25 @@ def main():
         apply_drone(root, load_params(a.drone))
     if a.no_meshes:
         strip_meshes(root)
-    root.set("name", f"flycrane_{a.drone}")
+    name = f"flycrane_{a.drone}" + ("_slide" if a.slide else "")
+    if a.slide:
+        add_sliding_attachments(root)
+    root.set("name", name)
     summary(root, a.drone)
 
-    out = AMR / "flycrane_rod_data" / f"flycrane_{a.drone}.urdf"
+    out = AMR / "flycrane_rod_data" / f"{name}.urdf"
     text = minidom.parseString(ET.tostring(root)).toprettyxml(indent="  ")
     text = "\n".join(line for line in text.splitlines() if line.strip())
     out.write_text(text + "\n")
     print(f"[flycrane] wrote {out}")
 
     if a.convert:
-        usd_dir = AMR / f"flycrane_{a.drone}"
-        cmd = [sys.executable, str(a.convert_tool), str(out), str(usd_dir),
-               "--joint-stiffness", "0.0", "--joint-damping", "0.0", "--joint-target-type", "none"]
+        usd_dir = AMR / name
+        cmd = [sys.executable, str(a.convert_tool), str(out), str(usd_dir), "--joint-stiffness", "0.0",
+               "--joint-damping", "0.0", "--joint-target-type", "position" if a.slide else "none"]
         print("[flycrane] converting:\n  " + " ".join(cmd), flush=True)
         subprocess.run(cmd, check=True)
-        print(f"[flycrane] expected USD: {usd_dir}/flycrane_{a.drone}/flycrane_{a.drone}.usda")
+        print(f"[flycrane] expected USD: {usd_dir}/{name}/{name}.usda")
 
 
 if __name__ == "__main__":

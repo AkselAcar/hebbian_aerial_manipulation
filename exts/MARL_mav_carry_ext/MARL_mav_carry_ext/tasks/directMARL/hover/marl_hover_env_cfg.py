@@ -108,6 +108,7 @@ class MARLHoverEnvCfg(DirectMARLEnvCfg):
 
     # history of observations
     partial_obs = True  # if only local observations are used
+    include_drone_id = True  # False: the one-hot drone ID (3 values) is removed from each drone's observation (45 -> 42)
     history_len = 3
 
     possible_agents = ["falcon1", "falcon2", "falcon3"]
@@ -155,7 +156,7 @@ class MARLHoverEnvCfg(DirectMARLEnvCfg):
     # payload name
     payload_name = "load_odometry_sensor_link"
     # rope name and termination terms
-    rope_name = "rope_.*_link"
+    rope_name = "rope_[0-9]+_link"  # the cables only (not the rope_<i>_slide_*_link of a sliding-attachment USD)
     cable_angle_limits_drone = 0.0  # cos(angle) limits
     cable_angle_limits_payload = -math.sqrt(2) / 2  # cos(angle) limits
     cable_collision_threshold = 0.2
@@ -172,6 +173,41 @@ class MARLHoverEnvCfg(DirectMARLEnvCfg):
     # drone model: a preset of controllers/drone_params.py, set with use_drone() before creating the env
     drone: str = "falcon"
     hover_payload_share_kg = 1.4 / 3  # payload share per drone for the start rotor speeds (non-Falcon drones)
+
+    # randomised cable attachment points (needs the flycrane_<drone>_slide USD, see use_attachment_slide)
+    attach_slide = 0.0            # m, max distance each attachment moves from its nominal place (0 = fixed);
+                                  # along the rim in "rim" mode (>= 1 m: anywhere on the rim)
+    attach_mode = "rim"           # "rim": attachments slide along the basket's rim (edges of the top face),
+                                  # cyclic order of the cables kept (no crossing); "face": anywhere on the top face
+    attach_rim_half_xy = (0.27, 0.22)  # the rim the attachments move on (the nominal points lie on it)
+    attach_com_margin = 0.03      # m, the payload CoM must stay this far inside the attachment triangle
+    attach_min_spacing = 0.15     # m, minimum distance between two attachment points
+    attach_nominal_xy = ((0.27, 0.22), (0.27, -0.22), (-0.27, 0.0))  # payload frame (Jack's URDF)
+    payload_half_xy = (0.265, 0.215)  # attachments stay on the payload top face (0.275 x 0.225, minus 1 cm)
+    payload_com_xy = (0.0, 0.0)       # horizontal position of the payload CoM in the payload frame
+
+    def use_attachment_slide(self, max_offset: float, com_margin: float = 0.03, stiffness: float = 1e4,
+                             damping: float = 1e2):
+        """Random cable attachment points: switch to the flycrane_<drone>_slide USD (two prismatic joints per
+        attachment, scripts/assets/build_flycrane_asset.py --slide), hold the joints with a stiff position drive,
+        and let the env draw new offsets at every reset (each attachment within max_offset of its nominal point,
+        the payload CoM at least com_margin inside the triangle of the three attachment points).
+        Call after use_drone."""
+        from pathlib import Path
+
+        from isaaclab.actuators import ImplicitActuatorCfg
+
+        name = f"flycrane_{self.drone}_slide"
+        usd = Path(__file__).resolve().parents[3] / "assets/data/AMR" / name / name / f"{name}.usda"
+        if not usd.is_file():
+            raise FileNotFoundError(f"{usd} not found: sbatch jobs/build_flycrane_asset.sh {self.drone} --slide")
+        actuators = dict(self.robot_cfg.actuators)
+        actuators["rope_slides"] = ImplicitActuatorCfg(joint_names_expr=["rope_[0-9]+_slide_[xy]"],
+                                                       stiffness=stiffness, damping=damping)
+        self.robot_cfg = self.robot_cfg.replace(spawn=self.robot_cfg.spawn.replace(usd_path=str(usd)),
+                                                actuators=actuators)
+        self.attach_slide = float(max_offset)
+        self.attach_com_margin = float(com_margin)
 
     def use_drone(self, name: str, usd: str | None = None):
         """Select the drone model: controllers + motor model (drone_params preset) AND the matching flycrane USD.

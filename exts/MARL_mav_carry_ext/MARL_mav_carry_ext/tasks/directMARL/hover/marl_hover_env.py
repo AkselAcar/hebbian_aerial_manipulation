@@ -33,7 +33,7 @@ from isaaclab.utils.math import (
     quat_from_euler_xyz,
     quat_inv,
     quat_mul,
-    quat_rotate,
+    quat_apply,  # was quat_rotate (same rotation; quat_rotate prints a deprecation warning at every step)
     quat_unique,
     sample_uniform,
 )
@@ -64,6 +64,15 @@ class MARLHoverEnv(DirectMARLEnv):
             setattr(self, attr, ordered)
         print(f"[bodies] drones {[names[j] for j in self._falcon_idx]} | rotors {[names[j] for j in self._falcon_rotor_idx]}"
               f" | ropes {[names[j] for j in self._rope_idx]}", flush=True)
+
+        # sliding cable attachments (cfg.use_attachment_slide): joint order rope_1 x, y, rope_2 x, y, rope_3 x, y
+        self._slide_ids = None
+        if cfg.attach_slide > 0:
+            slide_names = [f"rope_{i}_slide_{a}" for i in (1, 2, 3) for a in ("x", "y")]
+            self._slide_ids = list(self.robot.find_joints(slide_names, preserve_order=True)[0])
+            self.attach_offsets = torch.zeros(self.num_envs, 3, 2, device=self.device)
+            print(f"[attach] random attachment points: max offset {cfg.attach_slide} m, CoM margin "
+                  f"{cfg.attach_com_margin} m, joints {slide_names}", flush=True)
 
         # configuration
         self._num_drones = len(self._falcon_idx)
@@ -332,6 +341,12 @@ class MARLHoverEnv(DirectMARLEnv):
             forces=self._forces, body_ids=self._falcon_rotor_idx
         )
 
+    def _strip_id(self, obs_t: torch.Tensor) -> torch.Tensor:
+        """Remove the one-hot drone ID (columns 12:15) when cfg.include_drone_id is False: 45 -> 42 values."""
+        if self.cfg.include_drone_id:
+            return obs_t
+        return torch.cat((obs_t[:, :12], obs_t[:, 15:]), dim=-1)
+
     def _get_observations(self) -> dict[str, torch.Tensor]:
 
         # local observations include:
@@ -388,7 +403,7 @@ class MARLHoverEnv(DirectMARLEnv):
                 dim=-1,
             )
 
-            self._observation_buffers["falcon1"].append(obs_falcon1_t)
+            self._observation_buffers["falcon1"].append(self._strip_id(obs_falcon1_t))
 
             obs_falcon2_t = torch.cat(
                 (
@@ -407,7 +422,7 @@ class MARLHoverEnv(DirectMARLEnv):
                 dim=-1,
             )
 
-            self._observation_buffers["falcon2"].append(obs_falcon2_t)
+            self._observation_buffers["falcon2"].append(self._strip_id(obs_falcon2_t))
 
             obs_falcon3_t = torch.cat(
                 (
@@ -426,7 +441,7 @@ class MARLHoverEnv(DirectMARLEnv):
                 dim=-1,
             )
 
-            self._observation_buffers["falcon3"].append(obs_falcon3_t)
+            self._observation_buffers["falcon3"].append(self._strip_id(obs_falcon3_t))
 
             obs_falcon1 = self._observation_buffers["falcon1"].buffer.reshape(self.num_envs, -1)
             obs_falcon2 = self._observation_buffers["falcon2"].buffer.reshape(self.num_envs, -1)
@@ -671,6 +686,8 @@ class MARLHoverEnv(DirectMARLEnv):
             env_ids = self.robot._ALL_INDICES
         # reset articulation and rigid body attributes
         super()._reset_idx(env_ids)
+        if self._slide_ids is not None:
+            self._randomize_attachments(env_ids)
         self._reset_target_pose(env_ids)
 
         for agent in self.cfg.possible_agents:
@@ -729,6 +746,94 @@ class MARLHoverEnv(DirectMARLEnv):
         #     "pitch": (-math.pi/4, math.pi/4),
         #     "yaw": (-math.pi, math.pi),
         # }
+
+    def _sample_attachments(self, n: int, n_try: int = 128) -> torch.Tensor:
+        """Offsets (n, 3, 2) of the 3 attachment points from their nominal places, in the payload frame: each
+        within cfg.attach_slide and on the payload top face, at least cfg.attach_min_spacing apart, with the
+        payload CoM at least cfg.attach_com_margin inside their triangle (otherwise one rotation of the
+        payload is not controllable). Rejection sampling; nominal points if no candidate is valid."""
+        c = self.cfg
+        dev = self.device
+        nom = torch.tensor(c.attach_nominal_xy, device=dev)                      # (3, 2)
+        if c.attach_mode == "rim":
+            p, ok = self._sample_rim(n, n_try, nom)
+            off = p - nom
+        else:
+            half = torch.tensor(c.payload_half_xy, device=dev)
+            lo = torch.maximum(torch.full_like(nom, -c.attach_slide), -half - nom)
+            hi = torch.minimum(torch.full_like(nom, c.attach_slide), half - nom)
+            off = lo + (hi - lo) * torch.rand(n, n_try, 3, 2, device=dev)       # (n, k, 3, 2)
+            p = nom + off
+            ok = torch.ones(n, n_try, dtype=torch.bool, device=dev)
+        com = torch.tensor(c.payload_com_xy, device=dev)
+
+        def cross(u, v):
+            return u[..., 0] * v[..., 1] - u[..., 1] * v[..., 0]
+
+        a, b, cc = p[..., 0, :], p[..., 1, :], p[..., 2, :]
+        orient = torch.sign(cross(b - a, cc - a))                               # triangle orientation
+        ok &= orient != 0
+        for s, e in ((a, b), (b, cc), (cc, a)):
+            edge = e - s
+            dist = orient * cross(edge, com - s) / edge.norm(dim=-1).clamp_min(1e-9)   # > 0: CoM inside
+            ok &= dist >= c.attach_com_margin
+            ok &= edge.norm(dim=-1) >= c.attach_min_spacing
+        first = torch.argmax(ok.int(), dim=1)                                   # first valid candidate
+        chosen = off[torch.arange(n, device=dev), first]
+        chosen[~ok.any(dim=1)] = 0.0
+        return chosen
+
+    def _sample_rim(self, n: int, n_try: int, nom: torch.Tensor):
+        """Candidate attachment points on the rim (rectangle attach_rim_half_xy), (n, k, 3, 2), and a mask of the
+        ones that keep the cables' cyclic order around the rim (so cables do not cross) and stay within
+        cfg.attach_slide of their nominal place, measured along the rim."""
+        hx, hy = self.cfg.attach_rim_half_xy
+        P = 4 * (hx + hy)                                  # rim length; s = 0 at (hx, -hy), counter-clockwise
+
+        def to_xy(s):
+            s = torch.remainder(s, P)
+            x = torch.empty_like(s); y = torch.empty_like(s)
+            e1, e2, e3 = 2 * hy, 2 * hy + 2 * hx, 4 * hy + 2 * hx
+            m = s < e1;                 x[m], y[m] = hx, -hy + s[m]                     # right edge (front)
+            m = (s >= e1) & (s < e2);   x[m], y[m] = hx - (s[m] - e1), hy               # left side
+            m = (s >= e2) & (s < e3);   x[m], y[m] = -hx, hy - (s[m] - e2)              # back edge
+            m = s >= e3;                x[m], y[m] = -hx + (s[m] - e3), -hy             # right side
+            return torch.stack([x, y], -1)
+
+        def to_s(pt):                                      # nominal points lie on the rim
+            x, y = float(pt[0]), float(pt[1])
+            if abs(x - hx) < 1e-6:
+                return y + hy
+            if abs(y - hy) < 1e-6:
+                return 2 * hy + (hx - x)
+            if abs(x + hx) < 1e-6:
+                return 2 * hy + 2 * hx + (hy - y)
+            return 4 * hy + 2 * hx + (x + hx)
+
+        s0 = torch.tensor([to_s(pt) for pt in nom], device=self.device)          # (3,)
+        reach = min(self.cfg.attach_slide, P / 2)
+        s = s0 + (2 * torch.rand(n, n_try, 3, device=self.device) - 1) * reach   # within reach along the rim
+        ok = torch.ones(n, n_try, dtype=torch.bool, device=self.device)
+        # same cyclic order as the nominal cables (going counter-clockwise from cable 0)
+        order = torch.argsort(torch.remainder(s0 - s0[0], P))
+        rel = torch.remainder(s - s[..., :1], P)
+        ok &= rel[..., order[1]] < rel[..., order[2]]
+        return to_xy(s), ok
+
+    def _randomize_attachments(self, env_ids):
+        env_ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
+        off = self._sample_attachments(len(env_ids))
+        self.attach_offsets[env_ids] = off
+        pos = off.reshape(len(env_ids), 6)
+        vel = torch.zeros_like(pos)
+        r = self.robot
+        if hasattr(r, "write_joint_position_to_sim_index"):            # Isaac Lab 3.0 API
+            r.write_joint_position_to_sim_index(position=pos, joint_ids=self._slide_ids, env_ids=env_ids)
+            r.write_joint_velocity_to_sim_index(velocity=vel, joint_ids=self._slide_ids, env_ids=env_ids)
+            r.set_joint_position_target_index(target=pos, joint_ids=self._slide_ids, env_ids=env_ids)
+        else:                                                          # older API
+            r.write_joint_state_to_sim(pos, vel, joint_ids=self._slide_ids, env_ids=env_ids)
+            r.set_joint_position_target(pos, joint_ids=self._slide_ids, env_ids=env_ids)
 
     def _reset_target_pose(self, env_ids):
         # reset goal rotation
@@ -818,8 +923,8 @@ class MARLHoverEnv(DirectMARLEnv):
 
     def _downwash_reward(self):
         # Plane equation for the payload
-        x_len_payload_env = quat_rotate(self.load_orientation, self.load_length_x)
-        y_len_payload_env = quat_rotate(self.load_orientation, self.load_length_y)
+        x_len_payload_env = quat_apply(self.load_orientation, self.load_length_x)
+        y_len_payload_env = quat_apply(self.load_orientation, self.load_length_y)
         edge_payload_x = self.load_position + x_len_payload_env
         edge_payload_y = self.load_position + y_len_payload_env
         plane_vec1 = edge_payload_x - self.load_position
@@ -828,7 +933,7 @@ class MARLHoverEnv(DirectMARLEnv):
         d = torch.sum(normal * self.load_position, dim=-1).unsqueeze(-1).unsqueeze(-1)  # Shape (num_envs, 1, 1)
 
         # Line equations for each drone's thrust direction
-        thrust_directions = quat_rotate(
+        thrust_directions = quat_apply(
             self.drone_orientations.view(-1, 4),
             torch.tensor([[0, 0, 1.0]] * self.num_envs * self._num_drones, device=self.device),
         ).view(self.num_envs, self._num_drones, 3)

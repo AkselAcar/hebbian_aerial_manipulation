@@ -54,8 +54,8 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     data = {}                                           # controller -> {mass: metrics}
     for folder in a.replays:
-        if not glob.glob(os.path.join(folder, "ep*.npz")):
-            continue
+        if not glob.glob(os.path.join(folder, "ep*.npz")) or "mjump" in os.path.basename(folder):
+            continue                                    # mid-flight mass changes are plotted by plot_exam.py
         fl, _ = load(folder)
         data.setdefault(controller_of(folder), {})[mass_of(folder)] = eval_metrics(fl)
     fig, ax = plt.subplots(1, 3, figsize=(17, 5), sharex=True)

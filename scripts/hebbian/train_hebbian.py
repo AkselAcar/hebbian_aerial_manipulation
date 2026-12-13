@@ -65,6 +65,17 @@ parser.add_argument("--zstats", type=str, default=os.path.join(os.path.dirname(o
                     help="json file with the per-input mean and std used by --obs_norm z")
 parser.add_argument("--mass_range", type=float, nargs=2, default=None, metavar=("LO", "HI"),
                     help="payload mass range in kg, new mass every reset (default: fixed 1.4 kg)")
+parser.add_argument("--attach_slide", type=float, default=0.0,
+                    help="random cable attachment points: max offset [m] of each from its nominal place, new at every "
+                         "reset (needs the flycrane_<drone>_slide USD; 0 = fixed attachments)")
+parser.add_argument("--com_margin", type=float, default=0.03,
+                    help="with --attach_slide: the payload CoM stays at least this far [m] inside the attachment triangle")
+parser.add_argument("--remove_id", action="store_true",
+                    help="remove the one-hot drone ID from the observation (45 -> 42 inputs, network rebuilt; needs "
+                         "--obs_norm z). Unlike --no_id, the ID inputs do not exist at all")
+parser.add_argument("--no_id", action="store_true",
+                    help="hide the one-hot drone ID (inputs 12:15): they reach the network as 0 after scaling, so "
+                         "the drones can only tell each other apart from their own observations")
 parser.add_argument("--save_theta_every", type=int, default=25,
                     help="OpenAI-ES: save the search centre every N generations in results/<run>/theta_hist/ "
                          "(replay one with replay_hebbian.py --gen N; 0 = off)")
@@ -183,6 +194,11 @@ def flat(x):
     return x.reshape(-1)
 
 
+def _o(obs):
+    """Column shift of the inputs after the drone ID: 0 with the ID (45 inputs), -3 without it (42, --remove_id)."""
+    return -3 if obs.shape[-1] == 42 else 0
+
+
 def plasticity_gate(obs_all, gate_pos, gate_att, mode="max"):
     """Neuromodulation of the Hebbian update, per drone (None = no gate).
 
@@ -194,9 +210,9 @@ def plasticity_gate(obs_all, gate_pos, gate_att, mode="max"):
     """
     terms = []
     if gate_pos > 0:
-        terms.append(obs_all[:, 33:36].norm(dim=1) / gate_pos)
+        terms.append(obs_all[:, 33 + _o(obs_all):36 + _o(obs_all)].norm(dim=1) / gate_pos)
     if gate_att > 0:
-        R = obs_all[:, 36:45].reshape(-1, 3, 3)
+        R = obs_all[:, 36 + _o(obs_all):45 + _o(obs_all)].reshape(-1, 3, 3)
         cos = ((R.diagonal(dim1=1, dim2=2).sum(1) - 1) / 2).clamp(-1, 1)
         terms.append(torch.rad2deg(torch.arccos(cos)) / gate_att)
     if not terms:
@@ -322,8 +338,8 @@ class Curriculum:
 
 def pose_errors(obs0):
     """Payload-goal distance [m] and attitude error [deg] of every env, from drone 0's observation."""
-    pos_err = obs0[:, 33:36].norm(dim=1)
-    R = obs0[:, 36:45].reshape(-1, 3, 3)                      # goal rotation x payload rotation^T
+    pos_err = obs0[:, 33 + _o(obs0):36 + _o(obs0)].norm(dim=1)
+    R = obs0[:, 36 + _o(obs0):45 + _o(obs0)].reshape(-1, 3, 3)                      # goal rotation x payload rotation^T
     cos = ((R.diagonal(dim1=1, dim2=2).sum(1) - 1) / 2).clamp(-1, 1)
     return pos_err, torch.rad2deg(torch.arccos(cos))
 
@@ -352,6 +368,10 @@ CURR_FIELDS = ["curr_heading_change_max_deg", "curr_tilt_max_deg", "curr_z_half_
 
 def main():
     n_input, n_output = 45, 5
+    if args_cli.remove_id:
+        if args_cli.no_id or args_cli.obs_norm != "z":
+            raise ValueError("--remove_id needs --obs_norm z and excludes --no_id")
+        n_input = 42
     fixed_w = None                           # start weights that are not evolved (--from_mappo)
     if args_cli.from_mappo:
         with open(os.path.join(args_cli.from_mappo, "train_args.json")) as f:
@@ -375,8 +395,11 @@ def main():
     T = args_cli.episode_steps
 
     env_cfg = MARLHoverEnvCfg()
+    env_cfg.include_drone_id = not args_cli.remove_id
     args_cli.drone = args_cli.drone or "falcon"            # saved in train_args.json
     env_cfg.use_drone(args_cli.drone, args_cli.robot_usd)
+    if args_cli.attach_slide > 0:
+        env_cfg.use_attachment_slide(args_cli.attach_slide, args_cli.com_margin)
     print(f"drone model: {env_cfg.drone} | USD {env_cfg.robot_cfg.spawn.usd_path}", flush=True)
     env_cfg.scene.num_envs = n_envs
     env_cfg.history_len = 1
@@ -436,6 +459,8 @@ def main():
     if args_cli.obs_norm == "z":
         with open(args_cli.zstats) as f:
             zs = json.load(f)
+        if args_cli.remove_id and len(zs["mean"]) == 45:                  # drop the ID entries (12:15)
+            zs = {**zs, "mean": zs["mean"][:12] + zs["mean"][15:], "std": zs["std"][:12] + zs["std"][15:]}
         obs_mean, obs_std = zs["mean"], zs["std"]
         with open(os.path.join(results_dir, "zstats.json"), "w") as f:   # kept with the run, read by the replay
             json.dump(zs, f, indent=1)
@@ -448,6 +473,10 @@ def main():
                             hidden=hidden, obs_mean=obs_mean, obs_std=obs_std)
     print(f"network {' -> '.join(map(str, sizes))} ({n_synapses} synapses, genome {D}), "
           f"inputs: {'z-normalised (' + args_cli.zstats + ')' if obs_mean is not None else 'fixed bounds'}", flush=True)
+    # value that makes the ID inputs exactly 0 after the input scaling (raw 0 with fixed bounds, the mean with z-norm)
+    id_fill = torch.tensor(obs_mean[12:15] if obs_mean is not None else [0.0, 0.0, 0.0], device=device)
+    if args_cli.no_id:
+        print("drone ID hidden: inputs 12:15 are 0 for the network", flush=True)
     print(f"lr schedule {args_cli.lr_schedule} (total {args_cli.lr_total_gens} gens, min {args_cli.lr_min_frac} x es_lr) | "
           f"plasticity brakes: decay {args_cli.hebb_decay}/s, gate {args_cli.hebb_gate} m, "
           f"{args_cli.hebb_gate_att} deg ({args_cli.hebb_gate_mode})", flush=True)
@@ -532,6 +561,8 @@ def main():
             pos_sum += pe * alive; att_sum += ae * alive
             # all drones of all envs in one batch: brain b = agent * n_envs + env
             obs_all = torch.cat([obs[a] for a in agents], dim=0)
+            if args_cli.no_id:
+                obs_all[:, 12:15] = id_fill.to(obs_all.dtype)
             mask = alive.repeat(n_agents)
             gate = plasticity_gate(obs_all, args_cli.hebb_gate, args_cli.hebb_gate_att, args_cli.hebb_gate_mode)
             acts = brains.act(obs_all, update_mask=mask, gate=gate)   # crashed swarms: weights frozen
