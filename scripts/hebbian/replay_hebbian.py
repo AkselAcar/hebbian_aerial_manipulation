@@ -106,6 +106,14 @@ parser.add_argument("--zero_action", action="store_true",
                          "is not used. Shows where the payload settles on its own (prints its tilt over time)")
 parser.add_argument("--freeze_after", type=float, default=-1,
                     help="switch plasticity off after this many seconds of each flight (default: never)")
+parser.add_argument("--record_dw", type=float, default=0.0,
+                    help="Hebbian runs, any network size: every this many seconds (0 = off) save how far every "
+                         "weight of every drone in every swarm is from its evolved start value "
+                         "(dw_ep<k>.npz, read by collapse_check.py)")
+parser.add_argument("--fail_drone", type=int, default=-1,
+                    help="drone failure test: drone index (0-based) whose thrust goes to 0 at --fail_at; "
+                         "all early terminations are switched off (the episode always lasts the full 20 s)")
+parser.add_argument("--fail_at", type=float, default=5.0, help="time of the drone failure [s]")
 parser.add_argument("--ckpt", type=str, default=None,
                     help="MAPPO run only: checkpoint to fly (default: the highest agent_<steps>.pt of the run)")
 parser.add_argument("--zero_id", action="store_true", help="set the one-hot drone ID inputs (12:15) to 0")
@@ -420,6 +428,10 @@ def main():
         env_cfg.observation_spaces = {a: (42 if remove_id else 45) * hist for a in env_cfg.possible_agents}
     if args_cli.seed >= 0:
         env_cfg.seed = args_cli.seed
+    if args_cli.fail_drone >= 0:
+        env_cfg.fail_drone = args_cli.fail_drone
+        env_cfg.fail_at = args_cli.fail_at
+        env_cfg.terminations_off = True
     if args_cli.payload_mass is not None:
         env_cfg.events.randomize_mass.params["mass_distribution_params"] = (args_cli.payload_mass,) * 2
     if args_cli.video:
@@ -499,6 +511,8 @@ def main():
     if not mappo and genome.size == 4 * brains.n_syn and os.path.isfile(fw):       # --from_mappo run: only A, B, C, D evolved
         genome = np.concatenate([np.load(fw).astype(np.float64).reshape(-1), genome])
         print(f"start weights from {fw} (fixed during training)", flush=True)
+    if args_cli.record_dw > 0 and mappo:
+        raise SystemExit("--record_dw is for Hebbian runs only")
     if args_cli.record_weights and (mappo or brains.W2 is None):
         raise SystemExit("--record_weights only supports the network with 2 hidden layers")
     stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -522,6 +536,8 @@ def main():
         label = f"signal_{args_cli.test_signal}"        # the genome is not used
     if args_cli.payload_mass is not None:
         label += f"_m{args_cli.payload_mass:g}"
+    if args_cli.fail_drone >= 0:
+        label += f"_fail{args_cli.fail_drone}at{args_cli.fail_at:g}s"
     if args_cli.lr != 0.001:
         label += f"_heblr{args_cli.lr:g}"          # e.g. _heblr0 = plasticity switched off
     if args_cli.freeze_after >= 0:
@@ -568,6 +584,8 @@ def main():
                                "att_err", "load_R", "goal_R", "load_linvel", "load_angvel",
                                "acc_meas", "rate_meas", "drone_quat"]}
         wrec = WeightRecorder(brains, args_cli.record_env, args_cli.record_every) if args_cli.record_weights else None
+        dw_every = int(round(args_cli.record_dw / u.step_dt)) if args_cli.record_dw > 0 else 0
+        dw_t, dw_rec = [], []
         frames, writer = [], None
         if args_cli.video:
             clip_tmp = os.path.join(out_dir, f"ep{ep}_tmp.mp4")
@@ -599,6 +617,11 @@ def main():
                 acts = test_signal_actions(args_cli.test_signal, t * u.step_dt, obs_all) * mask.unsqueeze(1)
             if wrec:
                 wrec.after(mask)
+            if dw_every and (t % dw_every == 0 or t == T - 1):
+                # weights minus their evolved start values, all layers in the genome order: (envs, drones, synapses)
+                d = torch.cat([(W - W0).reshape(n_agents, n_envs, -1) for W, W0 in zip(brains.Ws, brains.W_start)], -1)
+                dw_rec.append(d.permute(1, 0, 2).float().cpu().numpy())
+                dw_t.append((t + 1) * u.step_dt)
             acts = acts.view(n_agents, n_envs, -1)
             prev_sums = torch.stack([u._episode_sums[k].clone() for k in rew_names], 1)
             obs, rewards, terminated, truncated, _ = env.step({a: acts[i] for i, a in enumerate(agents)})
@@ -667,7 +690,16 @@ def main():
                             hebb_gate_att=hebb_gate_att, seed=args_cli.seed, hebb_gate_mode=hebb_gate_mode, zero_action=args_cli.zero_action,
                             rew_terms=np.stack(rew_rec), rew_names=np.array(rew_names),   # (T, n_envs, terms)
                             freeze_after=args_cli.freeze_after, zero_id=args_cli.zero_id,
-                            bbox=float(getattr(u.cfg, "bounding_box_threshold", 5.0)))
+                            bbox=float(getattr(u.cfg, "bounding_box_threshold", 5.0)),
+                            fail_drone=args_cli.fail_drone, fail_at=args_cli.fail_at)
+        if dw_rec:
+            w0 = torch.cat([W0[::n_envs].reshape(n_agents, -1) for W0 in brains.W_start], -1)   # (drones, synapses)
+            np.savez_compressed(os.path.join(out_dir, f"dw_ep{ep}.npz"), dw=np.stack(dw_rec), t=np.array(dw_t),
+                                w_start=w0.float().cpu().numpy(), layer_sizes=np.array(brains.n_layer),
+                                first_crash=first_crash, attach_offsets=attach0, step_dt=u.step_dt,
+                                hebbian_lr=args_cli.lr, hebb_decay=hebb_decay)
+            print(f"[dw] episode {ep}: {len(dw_t)} snapshots of {dw_rec[0].shape[-1]} weights x {n_agents} drones "
+                  f"x {n_envs} swarms", flush=True)
         if wrec:
             wpath = os.path.join(out_dir, f"weights_ep{ep}.npz")
             wrec.save(wpath, u.step_dt, int(first_crash[args_cli.record_env]))

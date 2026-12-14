@@ -1,0 +1,7 @@
+results/3263647_E2_long_omninxt
+results/3263649_E2_slowcurr_omninxt
+results/3263598_E2_continue_omninxt
+results/3263935_F1_mappo_omninxt_lr5e-5
+results/3264572_S1_static_g700_omninxt
+results/mappo_falcon_lr5e-5_resumed
+results/mappo_omninxt_lr5e-5_resumed

@@ -85,6 +85,14 @@ parser.add_argument("--from_mappo", type=str, default=None,
                          "sets --hidden, --obs_norm z and --zstats from that folder")
 parser.add_argument("--init_from", type=str, default=None,
                     help="start genome, e.g. results/<run>/theta.npy (default: zeros)")
+parser.add_argument("--block_updates", type=int, nargs=2, default=None, metavar=("RULE_GENS", "W_GENS"),
+                    help="OpenAI-ES, genome w_abcd: alternate the generations, RULE_GENS where only A, B, C, D are "
+                         "perturbed and updated (start weights identical in the population), then W_GENS where the "
+                         "whole genome is. 3 1 = 4 rule updates for 1 update of the start weights. "
+                         "Default: every generation perturbs and updates the whole genome")
+parser.add_argument("--block_w_only", action="store_true",
+                    help="with --block_updates: in the W generations perturb and update only the start weights "
+                         "(the rule waits)")
 parser.add_argument("--lr_schedule", choices=["const", "cosine"], default="const",
                     help="OpenAI-ES learning rate: constant, or cosine decay to lr_min_frac * es_lr")
 parser.add_argument("--lr_total_gens", type=int, default=1000, help="cosine: generations to reach the minimum")
@@ -150,6 +158,7 @@ import torch
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from utils.EA import CMAes, OpenAIES
+from utils.block_es import BlockOpenAIES
 from utils.batched_hebbian import BatchedHebbian
 
 import MARL_mav_carry_ext.tasks  # noqa: F401
@@ -444,8 +453,19 @@ def main():
                  "es_lr": args_cli.es_lr, "weight_decay": args_cli.weight_decay,
                  "es_optimizer": args_cli.es_optimizer, "lr_schedule": args_cli.lr_schedule,
                  "lr_total_gens": args_cli.lr_total_gens, "lr_min_frac": args_cli.lr_min_frac}
+    if args_cli.block_updates and args_cli.optimizer != "openai_es":
+        raise ValueError("--block_updates needs --optimizer openai_es")
     if args_cli.optimizer == "cmaes":
         learner = CMAes(ea_params, output_dir=results_dir)
+    elif args_cli.block_updates:
+        if args_cli.genome != "w_abcd":
+            raise ValueError("--block_updates needs --genome w_abcd (start weights and rules both evolved)")
+        learner = BlockOpenAIES({**ea_params, "n_w": n_synapses, "block_updates": args_cli.block_updates,
+                                 "block_joint": not args_cli.block_w_only},
+                                output_dir=results_dir)
+        print(f"block updates: {args_cli.block_updates[0]} generations on A, B, C, D only, then "
+              f"{args_cli.block_updates[1]} on {'the start weights only' if args_cli.block_w_only else 'the whole genome'}, "
+              f"repeated", flush=True)
     else:
         learner = OpenAIES(ea_params, output_dir=results_dir)
     print(f"optimizer={args_cli.optimizer}, es_optimizer={args_cli.es_optimizer}, "
@@ -510,6 +530,7 @@ def main():
         "es_step_norm",                                       # OpenAI-ES: size of the last update
         "payload_mass_min", "payload_mass_mean", "payload_mass_max",  # kg, this generation
         "es_lr_now",                                          # OpenAI-ES learning rate used this generation
+        "es_block",                                           # --block_updates: 1 = rule generation, 0 = start weights
     ] + CURR_FIELDS + [f"crash_{name}" for name in CRASH_REASONS]   # task / reward values, share of crashed swarms
     log_file = open(log_path, "w", newline="")
     log_writer = csv.DictWriter(log_file, fieldnames=log_fields)
@@ -669,6 +690,7 @@ def main():
             "es_step_norm": getattr(learner, "last_step_norm", 0.0),
             "payload_mass_min": pm_stats[0], "payload_mass_mean": pm_stats[1], "payload_mass_max": pm_stats[2],
             "es_lr_now": getattr(learner, "lr", np.nan),       # lr of the update just made
+            "es_block": {"rule": 1, "w": 0}.get(getattr(learner, "last_block", None), np.nan),
             **curr_now,
             **{f"crash_{name}": float(crash_frac[k]) for k, name in enumerate(CRASH_REASONS)},
         })
