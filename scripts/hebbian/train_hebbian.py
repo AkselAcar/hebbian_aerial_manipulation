@@ -79,6 +79,11 @@ parser.add_argument("--no_id", action="store_true",
 parser.add_argument("--save_theta_every", type=int, default=25,
                     help="OpenAI-ES: save the search centre every N generations in results/<run>/theta_hist/ "
                          "(replay one with replay_hebbian.py --gen N; 0 = off)")
+parser.add_argument("--fixed_w_from", type=str, default=None,
+                    help="results folder of a trained Hebbian or static run: its start weights are taken as they are "
+                         "and NOT evolved; only A, B, C, D are (genome abcd, starting at 0, so generation 0 flies "
+                         "exactly the static network of that run). Network size, input normalisation and ID "
+                         "setting are taken from that run")
 parser.add_argument("--from_mappo", type=str, default=None,
                     help="folder written by scripts/skrl/export_mappo_to_hebbian.py: its weights become the fixed "
                          "start weights, only A, B, C, D evolve (genome 4 x n, zeros = the MAPPO policy itself); "
@@ -381,7 +386,23 @@ def main():
         if args_cli.no_id or args_cli.obs_norm != "z":
             raise ValueError("--remove_id needs --obs_norm z and excludes --no_id")
         n_input = 42
-    fixed_w = None                           # start weights that are not evolved (--from_mappo)
+    fixed_w = None                           # start weights that are not evolved (--from_mappo, --fixed_w_from)
+    fixed_theta = None
+    if args_cli.fixed_w_from:
+        if args_cli.from_mappo or args_cli.init_from:
+            raise ValueError("--fixed_w_from excludes --from_mappo and --init_from")
+        with open(os.path.join(args_cli.fixed_w_from, "train_args.json")) as f:
+            m_args = json.load(f)
+        if bool(m_args.get("remove_id")) != bool(args_cli.remove_id):
+            raise ValueError(f"--fixed_w_from: that run has remove_id={bool(m_args.get('remove_id'))}; "
+                             f"{'add' if m_args.get('remove_id') else 'drop'} --remove_id")
+        fixed_theta = np.load(os.path.join(args_cli.fixed_w_from, "theta.npy")).astype(float).reshape(-1)
+        args_cli.hidden = list(m_args["hidden"])
+        args_cli.obs_norm = m_args.get("obs_norm", "fixed")
+        zf = os.path.join(args_cli.fixed_w_from, "zstats.json")
+        if args_cli.obs_norm == "z" and os.path.isfile(zf):
+            args_cli.zstats = zf
+        args_cli.genome = "abcd"
     if args_cli.from_mappo:
         with open(os.path.join(args_cli.from_mappo, "train_args.json")) as f:
             m_args = json.load(f)
@@ -433,6 +454,10 @@ def main():
     sizes = (n_input,) + hidden + (n_output,)
     n_synapses = sum(sizes[i] * sizes[i + 1] for i in range(len(sizes) - 1))  # 1139 for 17-17, 750 for 15
     D = {"w_abcd": 5, "abcd": 4, "w": 1}[args_cli.genome] * n_synapses           # 5695 / 4556 / 1139 for 17-17
+    if fixed_theta is not None:                 # a static run (W) or a Hebbian run (W | A | B | C | D): keep W
+        if fixed_theta.size not in (n_synapses, 5 * n_synapses):
+            raise ValueError(f"--fixed_w_from: theta has {fixed_theta.size} values, expected {n_synapses} or {5 * n_synapses}")
+        fixed_w = fixed_theta[:n_synapses].copy()
     if fixed_w is not None and fixed_w.size != n_synapses:
         raise ValueError(f"--from_mappo has {fixed_w.size} weights, the network needs {n_synapses}")
     x0 = np.zeros(D)  # outputs start at 0 = hold position
@@ -486,7 +511,7 @@ def main():
             json.dump(zs, f, indent=1)
     if fixed_w is not None:
         np.save(os.path.join(results_dir, "fixed_weights.npy"), fixed_w)    # read by the replay
-        print(f"start weights fixed from {args_cli.from_mappo} (mean |w| {np.abs(fixed_w).mean():.3f}); "
+        print(f"start weights fixed from {args_cli.from_mappo or args_cli.fixed_w_from} (mean |w| {np.abs(fixed_w).mean():.3f}); "
               f"evolving A, B, C, D only", flush=True)
     brains = BatchedHebbian(n_states=n_input, n_actions=n_output, lr=args_cli.lr, device=device,
                             decay=args_cli.hebb_decay * u.step_dt,       # per-second rate -> per step

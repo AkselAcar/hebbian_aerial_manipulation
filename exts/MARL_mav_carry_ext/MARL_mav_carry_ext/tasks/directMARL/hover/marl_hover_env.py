@@ -318,6 +318,13 @@ class MARLHoverEnv(DirectMARLEnv):
 
             forces = torch.cat(all_thrusts, dim=-1)
             torques = torch.cat(all_moments, dim=-1)
+            if self.cfg.fail_drone >= 0:          # drone failure: no thrust, no rotor torque from fail_at on
+                k = self.cfg.fail_drone
+                failed = (self.episode_length_buf * self.step_dt >= self.cfg.fail_at).unsqueeze(1)   # (envs, 1)
+                forces[:, 4 * k:4 * k + 4] = torch.where(failed, torch.zeros_like(forces[:, 4 * k:4 * k + 4]),
+                                                         forces[:, 4 * k:4 * k + 4])
+                torques[:, 4 * k:4 * k + 4] = torch.where(failed, torch.zeros_like(torques[:, 4 * k:4 * k + 4]),
+                                                          torques[:, 4 * k:4 * k + 4])
             self._forces[..., 2] = forces
             # rotor thrust saturation of this low-level step, per env (read by the training / replay scripts)
             frac = forces / self._drone_params.thrust_max                               # (envs, drones x 4)
@@ -672,6 +679,8 @@ class MARLHoverEnv(DirectMARLEnv):
             | self.drone_collision
             | self.body_pos_outside
         )
+        if self.cfg.terminations_off:            # failure test: the episode always runs to the time limit
+            terminations = torch.zeros_like(terminations)
         self.time_out = self.episode_length_buf >= self.max_episode_length - 1
 
         timed_outs = self.time_out

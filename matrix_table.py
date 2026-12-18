@@ -30,7 +30,7 @@ from diagnose_replay import eval_metrics, load
 CONDS = [("nominal", 0.0, 1.4), ("light 1.0 kg", 0.0, 1.0), ("heavy 1.8 kg", 0.0, 1.8),
          ("rim 15 cm", 0.15, 1.4), ("rim 20 cm", 0.2, 1.4), ("rim 25 cm", 0.25, 1.4), ("rim 15 + 1.8 kg", 0.15, 1.8)]
 JUMPS = [("jump to 2.2 kg", 2.2), ("jump to 0.7 kg", 0.7)]   # mid-flight change at 10 s (jobs/jump_dec7.sh)
-SKIP = ("goalatstart", "heblr", "freeze", "_noid", "signal_", "zero_action", "_gen", "best_")
+SKIP = ("goalatstart", "_fail", "heblr", "freeze", "_frozen", "_noid", "signal_", "zero_action", "_gen", "best_")
 
 
 def robust_metrics(fl, t_late=5.0, t_end=5.0):
@@ -67,6 +67,15 @@ def robust_metrics(fl, t_late=5.0, t_end=5.0):
                 t_settle=float(np.nanmedian(st)) if np.any(~np.isnan(st)) else np.nan)
 
 
+def load_flights(folder):
+    """diagnose_replay.load, with 'full' (flight without crash) decided against the real episode length: when every
+    swarm of an episode crashes, its file stops at the last crash and that flight was counted as complete."""
+    fl, names = load(folder)
+    for f in fl:
+        f["full"] = f["n"] >= f["T"]
+    return fl, names
+
+
 def short_name(run):
     b = os.path.basename(run.rstrip("/"))
     b = re.sub(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_", "", b)    # MAPPO folders start with a date
@@ -86,9 +95,14 @@ def trained_on(run):
     return 0.0, (1.4, 1.4)
 
 
+ONLY = None     # --only: keep only the replay folders whose name contains this (e.g. _dc0.3); else such variants are skipped
+
+
 def condition_of(folder):
     name = os.path.basename(folder)
     if any(s in name for s in SKIP):
+        return None
+    if (ONLY not in name) if ONLY else ("_dc" in name):
         return None
     j = re.search(r"_mjump([\d.]+?)at10s", name)
     if j:
@@ -113,7 +127,11 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--runs", required=True, help="the list given to jobs/matrix_dec7.sh")
     p.add_argument("--out", default="matrix_dec7")
+    p.add_argument("--only", default=None, help="use only the replays whose folder name contains this, e.g. _dc0.3 "
+                   "(flights with the drone-distance limit at 0.3 m)")
     a = p.parse_args()
+    global ONLY
+    ONLY = a.only
     with open(a.runs) as f:
         runs = [l.strip() for l in f if l.strip() and not l.strip().startswith("#")]
 
@@ -128,16 +146,22 @@ def main():
     rows = []
     for i, run in enumerate(runs):
         slide_tr, (mlo, mhi) = trained_on(run)
-        newest = {}
-        for d in sorted(glob.glob(os.path.join(run, "replay_*"))):     # names end with a timestamp: last = newest
+        # per condition: the replay with the most flights (a video replay of 1 swarm must not replace the
+        # 64-flight exam), the newest among equals (names end with a timestamp)
+        newest, n_fl = {}, {}
+        for d in sorted(glob.glob(os.path.join(run, "replay_*"))):
             c = condition_of(d)
-            if c and glob.glob(os.path.join(d, "ep*.npz")):
-                newest[c] = d
+            if not (c and glob.glob(os.path.join(d, "ep*.npz"))):
+                continue
+            st = re.search(r"(\d{8}_\d{6})$", os.path.basename(d))
+            key = (len(load(d)[0]), st.group(1) if st else "")      # most flights, then the newest by its time stamp
+            if key >= n_fl.get(c, (0, "")):
+                newest[c], n_fl[c] = d, key
         for j, (cname, slide, mass) in enumerate(CONDS):
             indist[i, j] = slide >= 0 and (slide <= slide_tr + 1e-6) and (mlo - 1e-6 <= mass <= mhi + 1e-6)
             if cname not in newest:
                 continue
-            fl, _ = load(newest[cname])
+            fl, _ = load_flights(newest[cname])
             m = eval_metrics(fl)
             score[i, j], succ[i, j], full[i, j] = m["score"], m["success_pct"], m["survival_pct"]
             rm = robust_metrics(fl)

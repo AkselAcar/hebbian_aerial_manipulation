@@ -106,6 +106,10 @@ parser.add_argument("--zero_action", action="store_true",
                          "is not used. Shows where the payload settles on its own (prints its tilt over time)")
 parser.add_argument("--freeze_after", type=float, default=-1,
                     help="switch plasticity off after this many seconds of each flight (default: never)")
+parser.add_argument("--drone_collision_dist", type=float, default=None,
+                    help="distance between two drones (centre to centre, m) under which the flight is ended as "
+                         "'drone_collision'. Default: the environment's value (0.6 m, a safety distance). "
+                         "E.g. 0.3 = about one drone width, 0 = never")
 parser.add_argument("--record_dw", type=float, default=0.0,
                     help="Hebbian runs, any network size: every this many seconds (0 = off) save how far every "
                          "weight of every drone in every swarm is from its evolved start value "
@@ -479,6 +483,9 @@ def main():
     if os.path.exists(tpath):
         with open(tpath) as f:
             targs = json.load(f)
+    if args_cli.drone_collision_dist is not None:
+        print(f"drone_collision distance: {u.cfg.drone_collision_threshold} m -> {args_cli.drone_collision_dist} m", flush=True)
+        u.cfg.drone_collision_threshold = float(args_cli.drone_collision_dist)
     hebb_decay = args_cli.hebb_decay if args_cli.hebb_decay is not None else float(targs.get("hebb_decay", 0.0))
     hebb_gate = args_cli.hebb_gate if args_cli.hebb_gate is not None else float(targs.get("hebb_gate", 0.0))
     hebb_gate_att = (args_cli.hebb_gate_att if args_cli.hebb_gate_att is not None
@@ -541,7 +548,9 @@ def main():
     if args_cli.lr != 0.001:
         label += f"_heblr{args_cli.lr:g}"          # e.g. _heblr0 = plasticity switched off
     if args_cli.freeze_after >= 0:
-        label += f"_freeze{args_cli.freeze_after:g}s"
+        label += f"_frozen{args_cli.freeze_after:g}s"       # "_freeze..." = old replays, where the weights decayed back
+    if args_cli.drone_collision_dist is not None:
+        label += f"_dc{args_cli.drone_collision_dist:g}"
     if args_cli.zero_id:
         label += "_noid"
     if args_cli.zero_action:
@@ -559,6 +568,7 @@ def main():
         if not mappo:
             brains.load(genome[None, :], n_envs, n_agents)
             brains.lr = args_cli.lr
+            brains.decay = hebb_decay * u.step_dt        # restored: --freeze_after switches it off during a flight
         if args_cli.seed >= 0:                       # same start/goal pairs for every controller
             torch.manual_seed(args_cli.seed + ep)
             np.random.seed(args_cli.seed + ep)
@@ -603,6 +613,7 @@ def main():
                 obs_all[:, 12:15] = id_fill.to(obs_all.dtype)
             if not mappo and args_cli.freeze_after >= 0 and t * u.step_dt >= args_cli.freeze_after:
                 brains.lr = 0.0
+                brains.decay = 0.0                       # without this the weights decay back to their start values
             mask = alive.repeat(n_agents)
             if wrec:
                 wrec.before(t, obs_all, bool(alive[args_cli.record_env]))

@@ -109,6 +109,12 @@ class MARLHoverEnvCfg(DirectMARLEnvCfg):
     # history of observations
     partial_obs = True  # if only local observations are used
     include_drone_id = True  # False: the one-hot drone ID (3 values) is removed from each drone's observation (45 -> 42)
+    # drone failure (Jack's test, Dec 11): from fail_at seconds into the episode, drone `fail_drone` (0-based) gives
+    # zero thrust and zero rotor torque; -1 = no failure. terminations_off: never end an episode early (the failed
+    # drone ends up hanging under the load, which would trip the crash checks); used for the failure test.
+    fail_drone = -1
+    fail_at = 5.0
+    terminations_off = False
     history_len = 3
 
     possible_agents = ["falcon1", "falcon2", "falcon3"]
