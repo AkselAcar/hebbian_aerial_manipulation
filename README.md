@@ -10,6 +10,9 @@
 
 Author - [Jack Zeng](https://jackzeng-robotics.github.io/) | [Paper](https://arxiv.org/abs/2508.01522)
 
+> **Branch `hebbian_aerial_manipulation`:** evolved Hebbian controllers for this task (semester project, Aksel Acar).
+> See [HEBBIAN.md](HEBBIAN.md) for what the branch adds and how to train, evaluate and analyse.
+
 https://github.com/user-attachments/assets/1528b863-b8f0-4388-bf7c-b2ef38446e11
 
 https://github.com/user-attachments/assets/dba039ce-b1ed-41af-ac63-9f42288d08d8

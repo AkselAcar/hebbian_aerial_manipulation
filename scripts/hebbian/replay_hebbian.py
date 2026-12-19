@@ -17,7 +17,7 @@ It only evaluates: nothing is trained here. By default the starts and goals come
 so every controller replayed with the same seed flies exactly the same flights. The plasticity
 settings (decay, gate) and the drone model are read from the run's train_args.json.
 
-Typical use (inside the container, see the jobs in jobs/, e.g. review_replays.sh):
+Typical use (inside the container, see the jobs in jobs/eval/, e.g. nominal_exam.sh):
   # statistics + trajectories, no rendering, many envs in parallel
   replay_hebbian.py --headless --results_dir results/<run> --num_envs 32 --n_episodes 2
   # one env, several episodes, with video (no --headless)
@@ -37,7 +37,7 @@ Output: <results_dir>/replay_<which>_<timestamp>/
   summary.txt                      survival and crash reasons per env
   weights_ep<k>.npz                with --record_weights: weights + activations of one swarm
                                    over time, and the weight change rate of all swarms
-Analysis scripts (project folder): diagnose_replay.py (errors table), plot_replay.py, plot_weights.py.
+Analysis scripts (analysis/): diagnose_replay.py (errors table), matrix_table.py, plot_replay.py.
 
 MAPPO with Jack's network (Dec 7): give --results_dir a train_mappo_full.py run folder
 (logs/skrl/mappo_full/<run>, the one with run_args.json and checkpoints/). The skrl policy then flies instead

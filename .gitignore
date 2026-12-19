@@ -11,26 +11,13 @@ profile.sh
 *.db
 reference_trajectories/
 
-# hebbian experiment outputs
+# Hebbian project: run data
 logs/
 results/
 *.out
 __pycache__/
 
-# run data
-/logs/
-/results/
-
-# outputs of the analysis scripts in the project root
-/*.png
-/*.csv
-/runs_*.txt
-/mass_runs.txt
-# run data
-/logs/
-/results/
-
-# outputs of the analysis scripts (project root)
+# outputs of the analysis scripts (written to the project root)
 /*.png
 /*.csv
 /runs_*.txt
